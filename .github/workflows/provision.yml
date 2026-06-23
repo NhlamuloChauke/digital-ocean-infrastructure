@@ -1,0 +1,185 @@
+name: Provision Infrastructure
+
+on:
+  workflow_dispatch:
+    inputs:
+      service:
+        description: "Service name to provision (e.g. spring-boot-backend). Leave blank for all."
+        required: false
+        default: ""
+      service_type:
+        description: "Filter by type (optional)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - backend
+          - frontend
+      action:
+        description: "Terraform action"
+        required: true
+        default: plan
+        type: choice
+        options:
+          - plan
+          - apply
+
+  # Auto-plan on any PR that touches service configs, modules, or templates
+  pull_request:
+    branches: [main]
+    paths:
+      - "services/**"
+      - "modules/**"
+      - "*.tf"
+      - "templates/**"
+
+env:
+  TF_VERSION: "1.7.5"
+
+jobs:
+  terraform:
+    name: "${{ github.event.inputs.action || 'plan' }} — ${{ github.event.inputs.service || 'all services' }}"
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Terraform Init
+        run: |
+          terraform init \
+            -backend-config="access_key=${{ secrets.DO_SPACES_ACCESS_KEY }}" \
+            -backend-config="secret_key=${{ secrets.DO_SPACES_SECRET_KEY }}"
+        env:
+          TF_VAR_do_token:        ${{ secrets.DO_TOKEN }}
+          TF_VAR_ssh_fingerprint: ${{ secrets.DO_SSH_FINGERPRINT }}
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      # ── Show what currently exists vs what is new ─────────────────────────
+      - name: Check existing servers
+        id: existing
+        run: |
+          echo "## Registered services"
+          echo ""
+          echo "### Backend services (services/backend/)"
+          ls services/backend/*.yml 2>/dev/null | xargs -I{} basename {} .yml | sed 's/^/  - /' || echo "  (none)"
+          echo ""
+          echo "### Frontend services (services/frontend/)"
+          ls services/frontend/*.yml 2>/dev/null | xargs -I{} basename {} .yml | sed 's/^/  - /' || echo "  (none)"
+
+      # ── Plan ─────────────────────────────────────────────────────────────
+      - name: Terraform Plan
+        id: plan
+        run: |
+          set +e
+          if [ -n "${{ github.event.inputs.service }}" ]; then
+            SERVICE="${{ github.event.inputs.service }}"
+            echo "Targeting service: $SERVICE"
+            terraform plan -no-color \
+              -target="module.vpc[\"$SERVICE\"]" \
+              -target="module.database[\"$SERVICE\"]" \
+              -target="module.volume[\"$SERVICE\"]" \
+              -target="module.droplet[\"$SERVICE\"]" \
+              -target="module.firewall[\"$SERVICE\"]" \
+              -out=tfplan 2>&1 | tee /tmp/plan.txt
+          else
+            terraform plan -no-color -out=tfplan 2>&1 | tee /tmp/plan.txt
+          fi
+
+          PLAN_EXIT=${PIPESTATUS[0]}
+
+          # Summarise: how many to add / change / destroy
+          SUMMARY=$(grep -E "^Plan:|No changes" /tmp/plan.txt || echo "See full plan above")
+          echo "summary=$SUMMARY" >> $GITHUB_OUTPUT
+
+          # Exit code 0 = no changes, 2 = changes, 1 = error
+          if [ "$PLAN_EXIT" = "1" ]; then exit 1; fi
+        env:
+          TF_VAR_do_token:        ${{ secrets.DO_TOKEN }}
+          TF_VAR_ssh_fingerprint: ${{ secrets.DO_SSH_FINGERPRINT }}
+
+      # ── PR comment with plan output ───────────────────────────────────────
+      - name: Post Plan to PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs   = require('fs');
+            const plan = fs.readFileSync('/tmp/plan.txt', 'utf8').slice(0, 60000);
+            const body = [
+              '### Terraform Plan',
+              '',
+              '```',
+              plan,
+              '```',
+              '',
+              `**${{ steps.plan.outputs.summary }}**`,
+              '',
+              `*Triggered by @${{ github.actor }}*`
+            ].join('\n');
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner:        context.repo.owner,
+              repo:         context.repo.repo,
+              body
+            });
+
+      # ── Apply ─────────────────────────────────────────────────────────────
+      - name: Terraform Apply
+        id: apply
+        if: >
+          github.event_name == 'workflow_dispatch' &&
+          github.event.inputs.action == 'apply'
+        run: terraform apply -auto-approve tfplan
+        env:
+          TF_VAR_do_token:        ${{ secrets.DO_TOKEN }}
+          TF_VAR_ssh_fingerprint: ${{ secrets.DO_SSH_FINGERPRINT }}
+
+      # ── Print server summary + SSH config ─────────────────────────────────
+      - name: Show provisioned servers
+        if: >
+          github.event_name == 'workflow_dispatch' &&
+          github.event.inputs.action == 'apply'
+        run: |
+          echo ""
+          echo "╔══════════════════════════════════════════════════════╗"
+          echo "║           PROVISIONED SERVERS                        ║"
+          echo "╚══════════════════════════════════════════════════════╝"
+          echo ""
+          terraform output -json servers | jq -r '
+            to_entries[] |
+            "  \(.key)\n    Type:  \(.value.type)\n    Stack: \(.value.stack)\n    IP:    \(.value.public_ip)\n    SSH:   \(.value.ssh)\n"
+          '
+          echo ""
+          echo "╔══════════════════════════════════════════════════════╗"
+          echo "║  Add to ~/.ssh/config on your local machine          ║"
+          echo "║  Then SSH using:  ssh root@<service-name>            ║"
+          echo "╚══════════════════════════════════════════════════════╝"
+          echo ""
+          terraform output -raw ssh_config
+          echo ""
+        env:
+          TF_VAR_do_token:        ${{ secrets.DO_TOKEN }}
+          TF_VAR_ssh_fingerprint: ${{ secrets.DO_SSH_FINGERPRINT }}
+
+      # ── No-op confirmation when nothing changed ───────────────────────────
+      - name: Confirm no changes
+        if: >
+          github.event_name == 'workflow_dispatch' &&
+          github.event.inputs.action == 'apply' &&
+          contains(steps.plan.outputs.summary, 'No changes')
+        run: |
+          echo ""
+          echo "✓ All servers already exist and are up to date."
+          echo "  No servers were created or modified."
+          echo ""

@@ -1,0 +1,12 @@
+# ── Angular Frontend ──────────────────────────────────────────────────────────
+# SSH after provisioning: ssh root@angular-frontend
+# Provisions: VPC + Droplet (Node 20 + Angular CLI + Docker + nginx) + Firewall
+# No database — serves the Angular dist build as static files via nginx.
+
+stack: angular
+region: nyc1
+size: s-1vcpu-1gb
+
+ports:
+  - 80
+  - 443

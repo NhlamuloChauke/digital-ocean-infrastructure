@@ -1,0 +1,59 @@
+name: Destroy Infrastructure
+
+on:
+  workflow_dispatch:
+    inputs:
+      service:
+        description: "Service name to destroy (must match filename in services/backend/ or services/frontend/ without .yml)"
+        required: true
+      confirm:
+        description: 'Type "DESTROY" to confirm this irreversible action'
+        required: true
+
+env:
+  TF_VERSION: "1.7.5"
+
+jobs:
+  destroy:
+    name: Destroy ${{ github.event.inputs.service }}
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Validate confirmation
+        if: github.event.inputs.confirm != 'DESTROY'
+        run: |
+          echo "::error::Confirmation text must be exactly 'DESTROY'. Aborting."
+          exit 1
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init
+        run: |
+          terraform init \
+            -backend-config="access_key=${{ secrets.DO_SPACES_ACCESS_KEY }}" \
+            -backend-config="secret_key=${{ secrets.DO_SPACES_SECRET_KEY }}"
+        env:
+          TF_VAR_do_token:        ${{ secrets.DO_TOKEN }}
+          TF_VAR_ssh_fingerprint: ${{ secrets.DO_SSH_FINGERPRINT }}
+
+      - name: Terraform Destroy (targeted)
+        run: |
+          SERVICE="${{ github.event.inputs.service }}"
+          echo "Destroying all resources for service: $SERVICE"
+          terraform destroy -auto-approve \
+            -target="digitalocean_database_firewall.this[\"$SERVICE\"]" \
+            -target="module.firewall[\"$SERVICE\"]" \
+            -target="module.droplet[\"$SERVICE\"]" \
+            -target="module.volume[\"$SERVICE\"]" \
+            -target="module.database[\"$SERVICE\"]" \
+            -target="module.vpc[\"$SERVICE\"]"
+        env:
+          TF_VAR_do_token:        ${{ secrets.DO_TOKEN }}
+          TF_VAR_ssh_fingerprint: ${{ secrets.DO_SSH_FINGERPRINT }}

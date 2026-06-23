@@ -1,0 +1,44 @@
+name: Infrastructure Drift Check
+
+# Runs nightly to detect any manual changes made outside of Terraform
+on:
+  schedule:
+    - cron: "0 6 * * *"   # 06:00 UTC daily
+  workflow_dispatch:
+
+env:
+  TF_VERSION: "1.7.5"
+
+jobs:
+  drift:
+    name: Detect Infrastructure Drift
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init
+        run: |
+          terraform init \
+            -backend-config="access_key=${{ secrets.DO_SPACES_ACCESS_KEY }}" \
+            -backend-config="secret_key=${{ secrets.DO_SPACES_SECRET_KEY }}"
+        env:
+          TF_VAR_do_token:        ${{ secrets.DO_TOKEN }}
+          TF_VAR_ssh_fingerprint: ${{ secrets.DO_SSH_FINGERPRINT }}
+
+      - name: Terraform Plan (drift detection)
+        id: plan
+        run: terraform plan -detailed-exitcode -no-color 2>&1 || true
+        env:
+          TF_VAR_do_token:        ${{ secrets.DO_TOKEN }}
+          TF_VAR_ssh_fingerprint: ${{ secrets.DO_SSH_FINGERPRINT }}
+
+      - name: Alert on drift
+        if: steps.plan.outputs.exitcode == '2'
+        run: |
+          echo "::warning::Infrastructure drift detected! Resources differ from Terraform state."
+          echo "Run the Provision workflow to reconcile."

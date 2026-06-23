@@ -1,0 +1,24 @@
+# ── Spring Boot Backend ────────────────────────────────────────────────────────
+# SSH after provisioning: ssh root@spring-boot-backend
+# Provisions: VPC + Droplet (Java 21 + Docker) + PostgreSQL + Block Volume + Firewall
+
+stack: spring-boot
+region: nyc1
+size: s-2vcpu-4gb
+
+ports:
+  - 8086
+
+database:
+  engine: pg
+  version: "16"
+  size: db-s-1vcpu-1gb
+  db_name: ims_db
+  db_user: ims_user
+  node_count: 1
+
+storage:
+  size_gb: 25
+
+# ssh_source_ips:
+#   - "YOUR_OFFICE_IP/32"
